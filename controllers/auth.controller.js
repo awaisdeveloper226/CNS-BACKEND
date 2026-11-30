@@ -3,6 +3,7 @@ const asyncHandler = require('express-async-handler');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
+const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
 const User = require('../models/User');
 const { sendOTPEmail } = require('../utils/emailService');
 
@@ -128,6 +129,65 @@ const logoutUser = asyncHandler(async (req, res) => {
 // =====================================================
 const getMe = asyncHandler(async (req, res) => {
   res.status(200).json(req.user);
+});
+
+// =====================================================
+// @desc    Permanently delete the logged-in account
+//          (cancels Stripe subscription first, then removes the user)
+// @route   DELETE /api/auth/me
+// @access  Private
+// =====================================================
+const deleteAccount = asyncHandler(async (req, res) => {
+  const { password } = req.body;
+
+  if (!password) {
+    res.status(400);
+    throw new Error('Password is required to delete your account');
+  }
+
+  // protect middleware strips the password, so load it fresh
+  const user = await User.findById(req.user._id).select(
+    '+password +stripeSubscriptionId'
+  );
+
+  if (!user) {
+    res.status(404);
+    throw new Error('User not found');
+  }
+
+  if (!(await user.matchPassword(password))) {
+    res.status(401);
+    throw new Error('Incorrect password');
+  }
+
+  // 1) Stop billing immediately. If this fails for any reason other than
+  //    "already gone", abort so we never delete a user who is still being charged.
+  if (user.stripeSubscriptionId) {
+    try {
+      await stripe.subscriptions.cancel(user.stripeSubscriptionId);
+    } catch (err) {
+      const alreadyGone =
+        err.code === 'resource_missing' ||
+        /already.*cancel/i.test(err.message || '');
+      if (!alreadyGone) {
+        console.error('❌ Delete account: Stripe cancel failed:', err.message);
+        res.status(500);
+        throw new Error('Could not cancel your subscription. Please try again or contact support.');
+      }
+    }
+  }
+
+  // 2) Delete data tied to this user.
+  //    TODO: add the models that store this user's data, for example:
+  //    await Instruction.deleteMany({ author: user._id });
+  //    await Comment.deleteMany({ user: user._id });
+  //    (or anonymize them instead if you want shared route knowledge to stay)
+
+  // 3) Delete the account itself
+  await User.deleteOne({ _id: user._id });
+
+  console.log(`🗑️ Account deleted by user request: ${user.email}`);
+  res.status(200).json({ message: 'Account deleted' });
 });
 
 // =====================================================
@@ -260,6 +320,7 @@ module.exports = {
   loginUser,
   logoutUser,
   getMe,
+  deleteAccount,
   forgotPassword,
   resetPassword,
 };
