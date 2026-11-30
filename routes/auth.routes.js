@@ -6,6 +6,7 @@ const {
   loginUser,
   logoutUser,
   getMe,
+  deleteAccount,
   forgotPassword,
   resetPassword,
 } = require('../controllers/auth.controller');
@@ -21,5 +22,6 @@ router.post('/reset-password', resetPassword);
 // Protected routes
 // ==========================
 router.get('/me', protect, getMe);
+router.delete('/me', protect, deleteAccount);
 router.post('/logout', protect, logoutUser);
 module.exports = router;
