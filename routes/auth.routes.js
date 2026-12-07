@@ -6,6 +6,7 @@ const {
   loginUser,
   logoutUser,
   getMe,
+  requestDeleteOtp,
   deleteAccount,
   forgotPassword,
   resetPassword,
@@ -22,6 +23,7 @@ router.post('/reset-password', resetPassword);
 // Protected routes
 // ==========================
 router.get('/me', protect, getMe);
+router.post('/request-delete-otp', protect, requestDeleteOtp);
 router.delete('/me', protect, deleteAccount);
 router.post('/logout', protect, logoutUser);
 module.exports = router;
