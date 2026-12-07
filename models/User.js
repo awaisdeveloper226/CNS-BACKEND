@@ -111,6 +111,15 @@ const UserSchema = new mongoose.Schema(
     cancelSubscriptionOTPExpiry: { type: Date,   default: null, select: false },
     cancelOtpRequestCount:       { type: Number, default: 0,    select: false },
     cancelOtpWindowStart:        { type: Date,   default: null, select: false },
+    // ── Delete-account OTP ──────────────────────────────
+    // Separate fields/counters again, so a code requested for one purpose
+    // can never be used for another (e.g. a cancellation code cannot delete
+    // the account). deleteOtpAttempts counts wrong guesses on the current code.
+    deleteAccountOTP:       { type: String, default: null, select: false },
+    deleteAccountOTPExpiry: { type: Date,   default: null, select: false },
+    deleteOtpRequestCount:  { type: Number, default: 0,    select: false },
+    deleteOtpWindowStart:   { type: Date,   default: null, select: false },
+    deleteOtpAttempts:      { type: Number, default: 0,    select: false },
   },
   { timestamps: true }
 );
