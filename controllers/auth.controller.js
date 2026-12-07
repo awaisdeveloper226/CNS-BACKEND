@@ -5,7 +5,7 @@ const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
 const User = require('../models/User');
-const { sendOTPEmail } = require('../utils/emailService');
+const { sendOTPEmail, sendDeleteAccountOTPEmail } = require('../utils/emailService');
 
 const generateToken = (id) =>
   jwt.sign({ id }, process.env.JWT_SECRET, { expiresIn: '30d' });
@@ -132,22 +132,14 @@ const getMe = asyncHandler(async (req, res) => {
 });
 
 // =====================================================
-// @desc    Permanently delete the logged-in account
-//          (cancels Stripe subscription first, then removes the user)
-// @route   DELETE /api/auth/me
+// @desc    Step 1 of 2 — email a confirmation code to the account's
+//          email address before deleting it. Nothing is deleted here.
+// @route   POST /api/auth/request-delete-otp
 // @access  Private
 // =====================================================
-const deleteAccount = asyncHandler(async (req, res) => {
-  const { password } = req.body;
-
-  if (!password) {
-    res.status(400);
-    throw new Error('Password is required to delete your account');
-  }
-
-  // protect middleware strips the password, so load it fresh
+const requestDeleteOtp = asyncHandler(async (req, res) => {
   const user = await User.findById(req.user._id).select(
-    '+password +stripeSubscriptionId'
+    '+deleteAccountOTP +deleteAccountOTPExpiry +deleteOtpRequestCount +deleteOtpWindowStart +deleteOtpAttempts'
   );
 
   if (!user) {
@@ -155,9 +147,95 @@ const deleteAccount = asyncHandler(async (req, res) => {
     throw new Error('User not found');
   }
 
-  if (!(await user.matchPassword(password))) {
-    res.status(401);
-    throw new Error('Incorrect password');
+  // ── Rate limit (own counters, separate from password reset) ──────────────
+  const now = Date.now();
+  const windowStart = user.deleteOtpWindowStart ? user.deleteOtpWindowStart.getTime() : 0;
+  const windowExpiry = windowStart + OTP_WINDOW_MS;
+  const inWindow = now < windowExpiry;
+
+  if (inWindow && user.deleteOtpRequestCount >= OTP_LIMIT) {
+    const minutesLeft = Math.ceil((windowExpiry - now) / 60000);
+    res.status(429);
+    throw new Error(
+      `Too many code requests. Please try again in ${minutesLeft} minute${minutesLeft === 1 ? '' : 's'}.`
+    );
+  }
+
+  if (!inWindow) {
+    user.deleteOtpWindowStart = new Date(now);
+    user.deleteOtpRequestCount = 1;
+  } else {
+    user.deleteOtpRequestCount += 1;
+  }
+  // ─────────────────────────────────────────────────────────────────────────
+
+  const otp = crypto.randomInt(100000, 999999).toString();
+  user.deleteAccountOTP = otp;
+  user.deleteAccountOTPExpiry = new Date(now + 10 * 60 * 1000); // 10 min
+  user.deleteOtpAttempts = 0;
+  await user.save();
+
+  try {
+    await sendDeleteAccountOTPEmail(user.email, otp, user.name);
+    console.log(`✅ Delete-account OTP sent to ${user.email} (${user.deleteOtpRequestCount}/${OTP_LIMIT} this hour)`);
+    res.status(200).json({ message: 'A confirmation code has been sent to your email' });
+  } catch (err) {
+    console.error('❌ Delete-account OTP email failed:', err.message);
+    user.deleteOtpRequestCount = Math.max(0, user.deleteOtpRequestCount - 1);
+    user.deleteAccountOTP = null;
+    user.deleteAccountOTPExpiry = null;
+    await user.save();
+    res.status(500);
+    throw new Error('Failed to send confirmation email. Please try again.');
+  }
+});
+
+// =====================================================
+// @desc    Step 2 of 2 — verify the emailed code, cancel the Stripe
+//          subscription immediately, then permanently delete the account.
+// @route   DELETE /api/auth/me
+// @access  Private
+// =====================================================
+const DELETE_OTP_MAX_ATTEMPTS = 5;
+
+const deleteAccount = asyncHandler(async (req, res) => {
+  const { otp } = req.body;
+
+  if (!otp) {
+    res.status(400);
+    throw new Error('Confirmation code is required');
+  }
+
+  const user = await User.findById(req.user._id).select(
+    '+deleteAccountOTP +deleteAccountOTPExpiry +deleteOtpAttempts +stripeSubscriptionId'
+  );
+
+  if (!user || !user.deleteAccountOTP || !user.deleteAccountOTPExpiry) {
+    res.status(400);
+    throw new Error('Invalid or expired code. Please request a new one.');
+  }
+
+  if (new Date() > user.deleteAccountOTPExpiry) {
+    user.deleteAccountOTP = null;
+    user.deleteAccountOTPExpiry = null;
+    await user.save();
+    res.status(400);
+    throw new Error('Code has expired. Please request a new one.');
+  }
+
+  if ((user.deleteOtpAttempts || 0) >= DELETE_OTP_MAX_ATTEMPTS) {
+    user.deleteAccountOTP = null;
+    user.deleteAccountOTPExpiry = null;
+    await user.save();
+    res.status(400);
+    throw new Error('Too many incorrect attempts. Please request a new code.');
+  }
+
+  if (user.deleteAccountOTP !== String(otp).trim()) {
+    user.deleteOtpAttempts = (user.deleteOtpAttempts || 0) + 1;
+    await user.save();
+    res.status(400);
+    throw new Error('Invalid code. Please check and try again.');
   }
 
   // 1) Stop billing immediately. If this fails for any reason other than
@@ -177,13 +255,7 @@ const deleteAccount = asyncHandler(async (req, res) => {
     }
   }
 
-  // 2) Delete data tied to this user.
-  //    TODO: add the models that store this user's data, for example:
-  //    await Instruction.deleteMany({ author: user._id });
-  //    await Comment.deleteMany({ user: user._id });
-  //    (or anonymize them instead if you want shared route knowledge to stay)
-
-  // 3) Delete the account itself
+  // 2) Delete the account itself
   await User.deleteOne({ _id: user._id });
 
   console.log(`🗑️ Account deleted by user request: ${user.email}`);
@@ -320,6 +392,7 @@ module.exports = {
   loginUser,
   logoutUser,
   getMe,
+  requestDeleteOtp,
   deleteAccount,
   forgotPassword,
   resetPassword,
